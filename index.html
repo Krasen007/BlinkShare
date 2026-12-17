@@ -30,6 +30,7 @@ pre{white-space:pre-wrap;word-break:break-all;font-size:12px;border:1px solid va
   <p class="mut">Your screen is sent as a still image about once a second. The relay keeps only the latest image in memory, and only someone with the viewer link can see it.</p>
 
   <section id="setup">
+    <p class="mut">Pick what to share below. Your browser will ask you to confirm, then you'll get a link for your agent.</p>
     <fieldset>
       <legend>What do you want to share?</legend>
       <label><input type="radio" name="mode" value="window" checked> One window or browser tab <span class="mut">(recommended)</span></label>
@@ -56,7 +57,9 @@ pre{white-space:pre-wrap;word-break:break-all;font-size:12px;border:1px solid va
 </main>
 <script>
 const $ = id => document.getElementById(id);
-const FORCE_MS = 10000, CHANGE_THRESHOLD = 0.1, CLIPBOARD_TOAST_MS = 1500, TW = 96, TH = 54;
+const FORCE_MS = 10000, CHANGE_THRESHOLD = 0.1, CLIPBOARD_TOAST_MS = 1500, REQUEST_TIMEOUT_MS = 10000, TW = 96, TH = 54;
+const RETRY_STATUS = 'Connection issue. Retrying...';
+const fetchWithTimeout = (url, opt = {}, ms = REQUEST_TIMEOUT_MS) => fetch(url, { ...opt, signal: AbortSignal.timeout(ms) });
 let st = null;
 const canvas = document.createElement('canvas');
 const thumb = document.createElement('canvas'); thumb.width = TW; thumb.height = TH;
@@ -79,7 +82,7 @@ async function start() {
   } catch (e) { return fail('Screen capture was cancelled or blocked. Pick a window or screen to start.'); }
   let r;
   try {
-    r = await fetch('/api/session', { method: 'POST' });
+    r = await fetchWithTimeout('/api/session', { method: 'POST' });
   } catch (e) {
     console.error('session create failed:', e);
     stream.getTracks().forEach(t => t.stop());
@@ -103,17 +106,19 @@ async function start() {
 async function call(path, opt) {
   let r;
   try {
-    r = await fetch('/api/s/' + st.sid + path, { ...opt, headers: { Authorization: 'Bearer ' + st.pushToken, ...(opt.headers || {}) } });
+    r = await fetchWithTimeout('/api/s/' + st.sid + path, { ...opt, headers: { Authorization: 'Bearer ' + st.pushToken, ...(opt.headers || {}) } });
   } catch (e) {
     console.warn('relay request failed:', path, e);
+    if (st) $('stat').textContent = RETRY_STATUS;
     return null;
   }
   if ([401, 404, 410].includes(r.status)) { stop('The session ended on the relay.'); return null; }
-  if (!r.ok) { console.warn('relay request failed:', path, r.status); return null; }
+  if (!r.ok) { console.warn('relay request failed:', path, r.status); if (st) $('stat').textContent = RETRY_STATUS; return null; }
   try {
     return await r.json();
   } catch (e) {
     console.warn('relay response was not JSON:', path, e);
+    if (st) $('stat').textContent = RETRY_STATUS;
     return null;
   }
 }
@@ -140,7 +145,7 @@ async function tick() {
     if (blob.type !== $('fmt').value) blob = await enc('image/jpeg'); // browser can't encode WebP
     const j = await call('/frame', { method: 'POST', headers: { 'X-Captured-At': capturedAt, 'X-Width': canvas.width, 'X-Height': canvas.height }, body: blob });
     if (j) { st.prev = px; st.lastSent = capturedAt; st.sent++; st.kb = Math.round(blob.size / 1024); ingest(j); }
-  } catch (e) { console.warn('capture tick failed:', e); $('stat').textContent = 'Temporary capture/upload error, retrying...'; }
+  } catch (e) { console.warn('capture tick failed:', e); if (st) $('stat').textContent = RETRY_STATUS; }
   finally { if (st) st.busy = false; }
 }
 
@@ -160,7 +165,7 @@ async function stop(msg) {
   $('live').hidden = true; $('setup').hidden = false;
   if (msg) $('err').textContent = msg;
   try {
-    const r = await fetch('/api/s/' + s.sid, { method: 'DELETE', headers: { Authorization: 'Bearer ' + s.pushToken }, keepalive: true });
+    const r = await fetchWithTimeout('/api/s/' + s.sid, { method: 'DELETE', headers: { Authorization: 'Bearer ' + s.pushToken }, keepalive: true });
     if (!r.ok && r.status !== 404) console.warn('session cleanup failed:', r.status);
   } catch (e) {
     console.warn('session cleanup failed:', e);
