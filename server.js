@@ -152,6 +152,7 @@ const server = http.createServer(async (req, res) => {
     }
     json(res, 405, { error: 'method not allowed' });
   } catch (e) {
+    console.error('unhandled request error:', e);
     if (!res.headersSent) json(res, e.code === 413 ? 413 : 500, { error: 'error' });
   }
 });
@@ -162,4 +163,4 @@ setInterval(() => { // expire idle/old sessions and stale rate-limit entries
   for (const [ip, ts] of createLog) if (ts.every(t => now - t > 60e3)) createLog.delete(ip);
 }, 30e3).unref();
 
-server.listen(PORT, () => console.log('BlinkShare relay listening on :' + PORT));
+server.listen(PORT, () => console.log('BlinkShare relay listening on : http://localhost:' + PORT));

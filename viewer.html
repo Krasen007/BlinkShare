@@ -26,7 +26,8 @@ async function loop() {
     try {
       const r = await fetch('/api/s/' + sid + '/frame?after=' + seq + '&wait=15', { headers: { Authorization: 'Bearer ' + key }, cache: 'no-store' });
       if ([401, 404, 410].includes(r.status)) {
-        ended = true;
+        ended = true; m = null;
+        $('info').textContent = ''; $('f').hidden = true;
         return $('state').textContent = r.status === 401 ? 'The key in this link is wrong.' : 'This session has ended or does not exist.';
       }
       const h = n => +r.headers.get(n);
@@ -39,17 +40,18 @@ async function loop() {
         blobUrl = u;
       }
       if (m.paused) $('f').hidden = true;
-    } catch (e) { m = null; $('state').textContent = 'Connection lost, retrying...'; await sleep(2000); }
+    } catch (e) { m = null; console.warn('viewer request failed:', e); $('state').textContent = 'Connection lost, retrying...'; await sleep(2000); }
   }
 }
 
 setInterval(() => {
-  if (!m) return;
-  const waiting = m.age < 0;
+  if (!m || ended) return;
+  const elapsed = Date.now() - m.at, alive = m.alive + elapsed, age = m.age < 0 ? -1 : m.age + elapsed;
+  const waiting = age < 0;
   $('state').textContent = m.paused ? 'The sharer paused the share'
-    : m.alive > 20000 ? 'No signal from the sharer for ' + Math.round(m.alive / 1000) + ' s. The share may have stopped.'
+    : alive > 20000 ? 'No signal from the sharer for ' + Math.round(alive / 1000) + ' s. The share may have stopped.'
     : waiting ? 'Waiting for the first frame...' : 'Live';
-  $('info').textContent = waiting || m.paused ? '' : 'Frame is ' + ((m.age + Date.now() - m.at) / 1000).toFixed(1) + ' s old, ' + m.w + 'x' + m.h + ', number ' + m.seq;
+  $('info').textContent = waiting || m.paused ? '' : 'Frame is ' + (age / 1000).toFixed(1) + ' s old, ' + m.w + 'x' + m.h + ', number ' + m.seq;
 }, 500);
 loop();
 </script>

@@ -28,7 +28,6 @@ pre{white-space:pre-wrap;word-break:break-all;font-size:12px;border:1px solid va
 <main>
   <h1>BlinkShare</h1>
   <p class="mut">Your screen is sent as a still image about once a second. The relay keeps only the latest image in memory, and only someone with the viewer link can see it.</p>
-  <p><a href="viewer.html">Open viewer</a></p>
 
   <section id="setup">
     <fieldset>
@@ -57,7 +56,7 @@ pre{white-space:pre-wrap;word-break:break-all;font-size:12px;border:1px solid va
 </main>
 <script>
 const $ = id => document.getElementById(id);
-const FORCE_MS = 10000, TW = 96, TH = 54;
+const FORCE_MS = 10000, CHANGE_THRESHOLD = 0.1, CLIPBOARD_TOAST_MS = 1500, TW = 96, TH = 54;
 let st = null;
 const canvas = document.createElement('canvas');
 const thumb = document.createElement('canvas'); thumb.width = TW; thumb.height = TH;
@@ -78,10 +77,17 @@ async function start() {
       selfBrowserSurface: 'exclude', monitorTypeSurfaces: win ? 'exclude' : 'include',
     });
   } catch (e) { return fail('Screen capture was cancelled or blocked. Pick a window or screen to start.'); }
-  const r = await fetch('/api/session', { method: 'POST' }).catch(() => null);
-  if (!r || !r.ok) {
+  let r;
+  try {
+    r = await fetch('/api/session', { method: 'POST' });
+  } catch (e) {
+    console.error('session create failed:', e);
     stream.getTracks().forEach(t => t.stop());
-    return fail(r && r.status === 429 ? 'Too many sessions started. Wait a minute and try again.' : 'Could not reach the relay.');
+    return fail('Could not reach the relay.');
+  }
+  if (!r.ok) {
+    stream.getTracks().forEach(t => t.stop());
+    return fail(r.status === 429 ? 'Too many sessions started. Wait a minute and try again.' : 'Could not reach the relay.');
   }
   const s = await r.json();
   const video = document.createElement('video');
@@ -95,9 +101,21 @@ async function start() {
 }
 
 async function call(path, opt) {
-  const r = await fetch('/api/s/' + st.sid + path, { ...opt, headers: { Authorization: 'Bearer ' + st.pushToken, ...(opt.headers || {}) } });
+  let r;
+  try {
+    r = await fetch('/api/s/' + st.sid + path, { ...opt, headers: { Authorization: 'Bearer ' + st.pushToken, ...(opt.headers || {}) } });
+  } catch (e) {
+    console.warn('relay request failed:', path, e);
+    return null;
+  }
   if ([401, 404, 410].includes(r.status)) { stop('The session ended on the relay.'); return null; }
-  return r.ok ? r.json() : null;
+  if (!r.ok) { console.warn('relay request failed:', path, r.status); return null; }
+  try {
+    return await r.json();
+  } catch (e) {
+    console.warn('relay response was not JSON:', path, e);
+    return null;
+  }
 }
 
 async function tick() {
@@ -112,7 +130,7 @@ async function tick() {
     const px = tctx.getImageData(0, 0, TW, TH).data;
     let d = 0;
     if (st.prev) for (let i = 0; i < px.length; i += 4) d += Math.abs(px[i] - st.prev[i]) + Math.abs(px[i + 1] - st.prev[i + 1]) + Math.abs(px[i + 2] - st.prev[i + 2]);
-    const changed = !st.prev || d / (TW * TH * 3) > 0.1 || capturedAt - st.lastSent > FORCE_MS;
+    const changed = !st.prev || d / (TW * TH * 3) > CHANGE_THRESHOLD || capturedAt - st.lastSent > FORCE_MS;
     if (!changed) return ingest(await call('/ping', { method: 'POST', headers: { 'X-Paused': '0' } }));
     const sc = Math.min(1, +$('maxw').value / v.videoWidth);
     canvas.width = Math.round(v.videoWidth * sc); canvas.height = Math.round(v.videoHeight * sc);
@@ -122,7 +140,7 @@ async function tick() {
     if (blob.type !== $('fmt').value) blob = await enc('image/jpeg'); // browser can't encode WebP
     const j = await call('/frame', { method: 'POST', headers: { 'X-Captured-At': capturedAt, 'X-Width': canvas.width, 'X-Height': canvas.height }, body: blob });
     if (j) { st.prev = px; st.lastSent = capturedAt; st.sent++; st.kb = Math.round(blob.size / 1024); ingest(j); }
-  } catch (e) { /* transient network error: try again next tick */ }
+  } catch (e) { console.warn('capture tick failed:', e); $('stat').textContent = 'Temporary capture/upload error, retrying...'; }
   finally { if (st) st.busy = false; }
 }
 
@@ -134,19 +152,32 @@ function ingest(j) {
     'This session ends in ' + Math.max(0, Math.round(j.expiresInMs / 60000)) + ' min if idle.';
 }
 
-function stop(msg) {
+async function stop(msg) {
   if (!st) return;
   const s = st; st = null;
   ticker.postMessage(0);
   s.stream.getTracks().forEach(t => t.stop());
-  fetch('/api/s/' + s.sid, { method: 'DELETE', headers: { Authorization: 'Bearer ' + s.pushToken }, keepalive: true }).catch(() => {});
   $('live').hidden = true; $('setup').hidden = false;
   if (msg) $('err').textContent = msg;
+  try {
+    const r = await fetch('/api/s/' + s.sid, { method: 'DELETE', headers: { Authorization: 'Bearer ' + s.pushToken }, keepalive: true });
+    if (!r.ok && r.status !== 404) console.warn('session cleanup failed:', r.status);
+  } catch (e) {
+    console.warn('session cleanup failed:', e);
+  }
 }
 
 $('go').onclick = start;
 $('stop').onclick = () => stop('');
 $('pause').onclick = () => { st.paused = !st.paused; st.lastSent = 0; $('pause').textContent = st.paused ? 'Resume' : 'Pause'; tick(); };
-$('copy').onclick = async () => { await navigator.clipboard.writeText($('link').value); $('copy').textContent = 'Copied'; setTimeout(() => $('copy').textContent = 'Copy', 1500); };
+$('copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($('link').value);
+    $('copy').textContent = 'Copied';
+  } catch (e) {
+    console.warn('clipboard write failed:', e);
+  }
+  setTimeout(() => $('copy').textContent = 'Copy', CLIPBOARD_TOAST_MS);
+};
 addEventListener('pagehide', () => stop(''));
 </script>
