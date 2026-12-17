@@ -26,6 +26,7 @@ const MAX_MS = positiveInt('MAX_MS', 2 * 3600e3);
 const MAX_SESSIONS = positiveInt('MAX_SESSIONS', 100);
 const MAX_FRAME = positiveInt('MAX_FRAME', 1.5 * 1024 * 1024);
 const MIN_PUSH_GAP_MS = 150;
+const VIEWER_TTL_MS = 25000, PENDING_TTL_MS = 12000, DENIED_TTL_MS = 60000;
 
 const sessions = new Map();
 const pages = {
@@ -72,6 +73,28 @@ const status = s => {
 const wake = s => { for (const w of [...s.waiters]) w(); };
 function end(s) { s.dead = true; s.frame = null; sessions.delete(s.id); wake(s); }
 
+const viewerIdOf = req => {
+  const raw = String(req.headers['x-viewer-id'] || '');
+  return /^[\w-]{1,64}$/.test(raw) ? raw : 'anonymous';
+};
+const viewerTtl = status => status === 'allowed' ? VIEWER_TTL_MS : status === 'pending' ? PENDING_TTL_MS : DENIED_TTL_MS;
+function pruneViewers(s, now) {
+  for (const [id, v] of s.viewers) if (now - v.seenAt > viewerTtl(v.status)) s.viewers.delete(id);
+}
+function viewerAccess(s, id, now) {
+  if (!s.singleViewer) return 'allowed';
+  pruneViewers(s, now);
+  let v = s.viewers.get(id);
+  if (!v) {
+    const busy = [...s.viewers.values()].some(x => x.status === 'allowed');
+    v = { status: busy ? 'pending' : 'allowed', at: now, seenAt: now };
+    s.viewers.set(id, v);
+  } else {
+    v.seenAt = now;
+  }
+  return v.status;
+}
+
 const createLog = new Map();
 function allowCreate(ip) {
   const now = Date.now(), recent = (createLog.get(ip) || []).filter(t => now - t < 60e3);
@@ -114,14 +137,19 @@ function serveFrame(req, res, s, url) {
   res.on('close', () => { clearTimeout(t); s.waiters.delete(w); });
 }
 
-function createSession(req, res) {
+async function createSession(req, res) {
   const ip = (process.env.TRUST_PROXY && req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
   if (!allowCreate(ip) || sessions.size >= MAX_SESSIONS) return json(res, 429, { error: 'busy' });
+  let singleViewer = false;
+  try {
+    const raw = await readBody(req, 1024);
+    if (raw.length) { const o = JSON.parse(raw.toString('utf8')); singleViewer = !!o && o.singleViewer === true; }
+  } catch {}
   const now = Date.now();
   const s = {
     id: token(9), pushToken: token(), viewToken: token(), created: now, lastActive: now, aliveAt: now,
     lastPushAt: 0, lastViewAt: 0, frame: null, type: '', seq: 0, w: 0, h: 0, capturedAt: 0, receivedAt: 0,
-    paused: false, dead: false, waiters: new Set(),
+    paused: false, dead: false, singleViewer, viewers: new Map(), waiters: new Set(),
   };
   sessions.set(s.id, s);
   json(res, 200, { sid: s.id, pushToken: s.pushToken, viewToken: s.viewToken });
@@ -139,9 +167,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && p === '/') return send(res, 200, pages.sharer, PAGE);
     if (req.method === 'GET' && /^\/v\/[\w-]+$/.test(p)) return send(res, 200, pages.viewer, PAGE);
-    if (req.method === 'POST' && p === '/api/session') return createSession(req, res);
+    if (req.method === 'POST' && p === '/api/session') return await createSession(req, res);
 
-    const m = p.match(/^\/api\/s\/([\w-]+)(?:\/(frame|ping|meta))?$/);
+    const m = p.match(/^\/api\/s\/([\w-]+)(?:\/(frame|ping|meta|viewers))?$/);
     const s = m && sessions.get(m[1]);
     if (!s) return json(res, 404, { error: 'not found' });
     const what = m[2] || '', key = bearer(req), now = Date.now();
@@ -152,6 +180,8 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && (what === 'frame' || what === 'meta')) { // viewer key
       if (!same(key, s.viewToken)) return json(res, 401, { error: 'bad key' });
+      const access = viewerAccess(s, viewerIdOf(req), now);
+      if (access !== 'allowed') return json(res, 403, { error: access });
       s.lastViewAt = now;
       if (what === 'frame') return serveFrame(req, res, s, url);
       const h = meta(s);
@@ -160,6 +190,23 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (!same(key, s.pushToken)) return json(res, 401, { error: 'bad key' }); // sharer key
+
+    if (req.method === 'GET' && what === 'viewers') {
+      pruneViewers(s, now);
+      return json(res, 200, { singleViewer: s.singleViewer, viewers: [...s.viewers].map(([id, v]) => ({ id, status: v.status })) });
+    }
+
+    if (req.method === 'POST' && what === 'viewers') {
+      let o;
+      try { o = JSON.parse((await readBody(req, 1024)).toString('utf8')); } catch { return json(res, 400, { error: 'bad request' }); }
+      if (!o || typeof o.id !== 'string' || !/^[\w-]{1,64}$/.test(o.id) || !['allow', 'deny'].includes(o.action)) return json(res, 400, { error: 'bad request' });
+      pruneViewers(s, now);
+      const v = s.viewers.get(o.id);
+      if (!v) return json(res, 404, { error: 'not found' });
+      v.status = o.action === 'allow' ? 'allowed' : 'denied';
+      v.at = v.seenAt = now;
+      return json(res, 200, { ok: true });
+    }
 
     if (req.method === 'DELETE' && !what) { end(s); return json(res, 200, { ok: true }); }
 

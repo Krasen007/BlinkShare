@@ -32,7 +32,9 @@ async function start() {
   }
   let r;
   try {
-    r = await fetchWithTimeout('/api/session', { method: 'POST' });
+    r = await fetchWithTimeout('/api/session', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ singleViewer: $('solo').checked }),
+    });
   } catch (e) {
     console.error('session create failed:', e);
     stream.getTracks().forEach(t => t.stop());
@@ -58,10 +60,13 @@ async function start() {
   try {
     const video = document.createElement('video');
     video.muted = true; video.playsInline = true; video.srcObject = stream; await video.play();
-    const session = { ...s, stream, video, paused: false, busy: false, prev: null, lastSent: 0, sent: 0, kb: 0, info: null };
+    const session = { ...s, stream, video, paused: false, busy: false, prev: null, lastSent: 0, sent: 0, kb: 0, info: null,
+      singleViewer: $('solo').checked, currentRequest: null, checkingViewers: false };
     st = session;
     stream.getVideoTracks()[0].onended = () => { if (st === session) stop('Sharing stopped.'); };
     $('pause').textContent = 'Pause';
+    $('mode2').value = win ? 'window' : 'monitor';
+    $('requests').hidden = true;
     $('link').value = location.origin + '/v/' + s.sid + '#t=' + s.viewToken;
     $('api').textContent = 'curl -H "Authorization: Bearer ' + s.viewToken + '" \\\n  "' + location.origin + '/api/s/' + s.sid + '/frame?after=0&wait=15" -o frame.jpg -D -';
     $('setup').hidden = true; $('live').hidden = false;
@@ -132,15 +137,83 @@ async function tick() {
 function ingest(j, session = st) {
   if (!j || st !== session) return;
   const seen = j.viewerSeenAgoMs;
-  $('stat').textContent = (session.paused ? 'Paused, nothing is being sent. ' : '') + 'Sent ' + session.sent + ' images (last one ' + session.kb + ' KB). ' +
-    (seen == null ? 'Nobody has opened the link yet. ' : seen < 20000 ? 'A viewer is connected. ' : 'Last viewed ' + Math.round(seen / 1000) + ' s ago. ') +
-    'This session ends in ' + Math.max(0, Math.round(j.expiresInMs / 60000)) + ' min if idle.';
+  const viewer = seen == null ? 'Nobody has opened the link yet. '
+    : seen < 20000 ? '<span class="ok">A viewer is connected.</span> '
+    : 'Last viewed ' + Math.round(seen / 1000) + ' s ago. ';
+  $('stat').innerHTML = (session.paused ? 'Paused, nothing is being sent. ' : '') + 'Sent ' + session.sent + ' images (last one ' + session.kb + ' KB). ' +
+    viewer + 'This session ends in ' + Math.max(0, Math.round(j.expiresInMs / 60000)) + ' min if idle.';
+}
+
+async function pollViewers() {
+  const session = st;
+  if (!session || !session.singleViewer || session.checkingViewers) return;
+  session.checkingViewers = true;
+  try {
+    const j = await call('/viewers', {}, session);
+    if (!j || st !== session) return;
+    const pending = (j.viewers || []).filter(v => v.status === 'pending');
+    session.currentRequest = pending.length ? pending[0].id : null;
+    $('requests').hidden = !pending.length;
+    if (pending.length) {
+      $('reqText').textContent = pending.length > 1
+        ? pending.length + ' viewers are asking to connect.'
+        : 'Another viewer is asking to connect.';
+    }
+  } finally {
+    if (st === session) session.checkingViewers = false;
+  }
+}
+
+async function answerViewer(action) {
+  const session = st;
+  if (!session || !session.currentRequest) return;
+  const j = await call('/viewers', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: session.currentRequest, action }),
+  }, session);
+  if (!j) return;
+  session.currentRequest = null;
+  $('requests').hidden = true;
+  pollViewers();
+}
+
+async function changeSource() {
+  const session = st;
+  if (!session) return;
+  $('change').disabled = true;
+  try {
+    const win = $('mode2').value === 'window';
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { displaySurface: win ? 'window' : 'monitor', frameRate: 5 }, audio: false,
+        selfBrowserSurface: 'exclude', monitorTypeSurfaces: win ? 'exclude' : 'include',
+      });
+    } catch (e) {
+      return;
+    }
+    if (st !== session) { stream.getTracks().forEach(t => t.stop()); return; }
+    const video = session.video, old = session.stream, oldTrack = old.getVideoTracks()[0];
+    if (oldTrack) oldTrack.onended = null;
+    video.srcObject = stream;
+    try { await video.play(); } catch (e) { console.warn('new capture play failed:', e); }
+    if (st !== session) { stream.getTracks().forEach(t => t.stop()); return; }
+    old.getTracks().forEach(t => t.stop());
+    session.stream = stream;
+    const track = stream.getVideoTracks()[0];
+    if (track) track.onended = () => { if (st === session) stop('Sharing stopped.'); };
+    session.prev = null; session.lastSent = 0;
+    $('err').textContent = '';
+    tick();
+  } finally {
+    $('change').disabled = false;
+  }
 }
 
 async function stop(msg) {
   if (!st) return;
   const s = st; st = null;
   ticker.postMessage(0);
+  $('requests').hidden = true;
   s.stream.getTracks().forEach(t => t.stop());
   $('live').hidden = true; $('setup').hidden = false;
   if (msg) $('err').textContent = msg;
@@ -154,6 +227,10 @@ async function stop(msg) {
 
 $('go').onclick = start;
 $('stop').onclick = () => stop('');
+$('change').onclick = changeSource;
+$('allow').onclick = () => answerViewer('allow');
+$('deny').onclick = () => answerViewer('deny');
+setInterval(pollViewers, 1000);
 $('pause').onclick = () => { st.paused = !st.paused; st.lastSent = 0; $('pause').textContent = st.paused ? 'Resume' : 'Pause'; tick(); };
 $('copy').onclick = async () => {
   try {

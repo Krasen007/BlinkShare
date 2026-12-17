@@ -7,6 +7,7 @@ import { getStore } from '@netlify/blobs';
 export const config = { path: '/api/*' };
 
 const IDLE_MS = 30 * 60e3, MAX_MS = 2 * 3600e3;
+const VIEWER_TTL_MS = 25000, PENDING_TTL_MS = 12000, DENIED_TTL_MS = 60000;
 const MAX_SESSIONS = +process.env.MAX_SESSIONS || 100;
 const MAX_FRAME = 1.5 * 1024 * 1024;
 const MIN_PUSH_GAP_MS = 150;
@@ -25,6 +26,47 @@ const sKey = sid => 's/' + sid;
 const fKey = sid => 'f/' + sid;
 const frameKey = (sid, seq) => 'f/' + sid + '/' + seq;
 const activityKey = sid => 'v/' + sid;
+const viewerPrefix = sid => 'w/' + sid + '/';
+const viewerKey = (sid, id) => viewerPrefix(sid) + id;
+const viewerTtl = status => status === 'allowed' ? VIEWER_TTL_MS : status === 'pending' ? PENDING_TTL_MS : DENIED_TTL_MS;
+const viewerIdOf = req => {
+  const raw = String(req.headers.get('x-viewer-id') || '');
+  return /^[\w-]{1,64}$/.test(raw) ? raw : 'anonymous';
+};
+
+async function loadViewers(sid, now) {
+  const prefix = viewerPrefix(sid);
+  const { blobs } = await store.list({ prefix });
+  const out = new Map();
+  for (const blob of blobs) {
+    const v = await store.get(blob.key, { type: 'json' }).catch(() => null);
+    if (!v || now - (v.seenAt || 0) > viewerTtl(v.status)) {
+      if (v) await store.delete(blob.key);
+      continue;
+    }
+    out.set(blob.key.slice(prefix.length), v);
+  }
+  return out;
+}
+
+async function viewerAccess(sid, id, now) {
+  const lock = 'locks/viewers/' + sid;
+  if (!(await acquireLock(lock, now))) return 'pending';
+  try {
+    const viewers = await loadViewers(sid, now);
+    let v = viewers.get(id);
+    if (!v) {
+      const busy = [...viewers.values()].some(x => x.status === 'allowed');
+      v = { status: busy ? 'pending' : 'allowed', at: now, seenAt: now };
+    } else {
+      v.seenAt = now;
+    }
+    await store.setJSON(viewerKey(sid, id), v);
+    return v.status;
+  } finally {
+    await store.delete(lock);
+  }
+}
 
 const frameHeaders = m => {
   const now = Date.now();
@@ -45,6 +87,9 @@ async function endSession(sid) {
   await store.delete(fKey(sid));
   const { blobs } = await store.list({ prefix: 'f/' + sid + '/' });
   for (const blob of blobs) await store.delete(blob.key);
+  const { blobs: viewerBlobs } = await store.list({ prefix: viewerPrefix(sid) });
+  for (const blob of viewerBlobs) await store.delete(blob.key);
+  await store.delete(activityKey(sid));
   await store.delete(sKey(sid));
 }
 
@@ -103,10 +148,11 @@ async function createSession(req, context, now) {
       } else live++;
     }
     if (live >= MAX_SESSIONS) return json(429, { error: 'busy' });
+    const payload = await req.json().catch(() => null);
     const m = {
       id: token(9), pushToken: token(), viewToken: token(), created: now, lastActive: now, aliveAt: now,
       lastPushAt: 0, type: '', seq: 0, w: 0, h: 0, capturedAt: 0, receivedAt: 0,
-      paused: false, hasFrame: false, frameKey: null,
+      paused: false, hasFrame: false, frameKey: null, singleViewer: !!payload && payload.singleViewer === true,
     };
     await store.setJSON(sKey(m.id), m);
     return json(200, { sid: m.id, pushToken: m.pushToken, viewToken: m.viewToken });
@@ -148,7 +194,7 @@ export default async (req, context) => {
     if (req.method === 'GET' && p === '/api/ready') return json(200, { status: 'ready' });
     if (req.method === 'POST' && p === '/api/session') return createSession(req, context, now);
 
-    const mm = p.match(/^\/api\/s\/([\w-]+)(?:\/(frame|ping|meta))?$/);
+    const mm = p.match(/^\/api\/s\/([\w-]+)(?:\/(frame|ping|meta|viewers))?$/);
     if (!mm) return json(404, { error: 'not found' });
     const sid = mm[1], what = mm[2] || '';
     let m = await loadSession(sid, now);
@@ -157,6 +203,10 @@ export default async (req, context) => {
 
     if (req.method === 'GET' && (what === 'frame' || what === 'meta')) { // viewer key
       if (!same(key, m.viewToken)) return json(401, { error: 'bad key' });
+      if (m.singleViewer) {
+        const access = await viewerAccess(sid, viewerIdOf(req), now);
+        if (access !== 'allowed') return json(403, { error: access });
+      }
       await store.setJSON(activityKey(sid), { lastViewAt: now });
       if (what === 'frame') return serveFrame(req, url, sid, m);
       const fh = frameHeaders(m);
@@ -174,6 +224,29 @@ export default async (req, context) => {
       m = await loadSession(sid, now);
       if (!m) return json(404, { error: 'not found' });
       if (!same(key, m.pushToken)) return json(401, { error: 'bad key' });
+
+      if (req.method === 'GET' && what === 'viewers') {
+        const viewers = await loadViewers(sid, now);
+        return json(200, { singleViewer: !!m.singleViewer, viewers: [...viewers].map(([id, v]) => ({ id, status: v.status })) });
+      }
+
+      if (req.method === 'POST' && what === 'viewers') {
+        const payload = await req.json().catch(() => null);
+        if (!payload || typeof payload.id !== 'string' || !/^[\w-]{1,64}$/.test(payload.id) || !['allow', 'deny'].includes(payload.action)) return json(400, { error: 'bad request' });
+        const lock = 'locks/viewers/' + sid;
+        if (!(await acquireLock(lock, now))) return json(503, { error: 'busy' });
+        try {
+          const viewers = await loadViewers(sid, now);
+          const v = viewers.get(payload.id);
+          if (!v) return json(404, { error: 'not found' });
+          v.status = payload.action === 'allow' ? 'allowed' : 'denied';
+          v.at = v.seenAt = now;
+          await store.setJSON(viewerKey(sid, payload.id), v);
+          return json(200, { ok: true });
+        } finally {
+          await store.delete(lock);
+        }
+      }
 
       if (req.method === 'DELETE' && !what) {
         await endSession(sid);

@@ -15,6 +15,10 @@
       <label><input type="radio" name="mode" value="window" checked> One window or browser tab <span class="mut">(recommended)</span></label>
       <label><input type="radio" name="mode" value="monitor"> My entire screen <span class="mut">(includes notifications and other windows)</span></label>
     </fieldset>
+    <fieldset>
+      <legend>Viewer access</legend>
+      <label><input type="checkbox" id="solo" checked> Only allow one viewer at a time <span class="mut">(you approve anyone else)</span></label>
+    </fieldset>
     <div class="row">
       <label>Send every <select id="every"><option value="500">0.5 s<option value="1000" selected>1 s<option value="2000">2 s<option value="5000">5 s</select></label>
       <label>Max width <select id="maxw"><option>1280<option selected>1600<option>2000</select></label>
@@ -29,6 +33,14 @@
     <p>Give this link to your agent. Anyone who has it can see what you share.</p>
     <div class="row"><input id="link" readonly aria-label="Viewer link"><button id="copy">Copy</button></div>
     <p id="stat" class="mut"></p>
+    <div id="requests" class="row" hidden>
+      <span id="reqText"></span>
+      <button id="allow">Allow</button><button id="deny">Deny</button>
+    </div>
+    <div class="row">
+      <label>New source <select id="mode2"><option value="window">Window or tab</option><option value="monitor">Entire screen</option></select></label>
+      <button id="change">Change screen or window</button>
+    </div>
     <div class="row"><button id="pause">Pause</button><button id="stop">Stop sharing</button></div>
     <details><summary>For agents that call the API directly</summary><pre id="api"></pre></details>
   </section>

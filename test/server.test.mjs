@@ -75,6 +75,44 @@ test('local relay auth, frames, polling, pause, expiry, and health', async t => 
 
 });
 
+test('single-viewer sessions require sharer approval for extra viewers', async t => {
+  const { port, child } = await startServer();
+  t.after(() => child.kill());
+  const base = `http://127.0.0.1:${port}`;
+  const created = await fetch(base + '/api/session', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ singleViewer: true }),
+  });
+  assert.equal(created.status, 200);
+  const session = await created.json();
+  const metaUrl = `${base}/api/s/${session.sid}/meta`;
+  const asViewer = id => fetch(metaUrl, { headers: { Authorization: 'Bearer ' + session.viewToken, 'X-Viewer-Id': id } });
+
+  assert.equal((await asViewer('viewer-a')).status, 200);
+  assert.equal((await asViewer('viewer-b')).status, 403);
+
+  const viewersUrl = `${base}/api/s/${session.sid}/viewers`;
+  const listed = await (await fetch(viewersUrl, { headers: { Authorization: 'Bearer ' + session.pushToken } })).json();
+  assert.equal(listed.singleViewer, true);
+  assert.deepEqual(listed.viewers.find(v => v.id === 'viewer-b'), { id: 'viewer-b', status: 'pending' });
+
+  const approve = await fetch(viewersUrl, {
+    method: 'POST', headers: { Authorization: 'Bearer ' + session.pushToken, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: 'viewer-b', action: 'allow' }),
+  });
+  assert.equal(approve.status, 200);
+  assert.equal((await asViewer('viewer-b')).status, 200);
+
+  assert.equal((await asViewer('viewer-c')).status, 403);
+  const deny = await fetch(viewersUrl, {
+    method: 'POST', headers: { Authorization: 'Bearer ' + session.pushToken, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: 'viewer-c', action: 'deny' }),
+  });
+  assert.equal(deny.status, 200);
+  const denied = await asViewer('viewer-c');
+  assert.equal(denied.status, 403);
+  assert.equal((await denied.json()).error, 'denied');
+});
+
 test('local relay expires idle sessions', async t => {
   const { port, child } = await startServer({ IDLE_MS: '100', MAX_MS: '1000' });
   t.after(() => child.kill());

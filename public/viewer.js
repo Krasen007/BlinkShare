@@ -5,16 +5,35 @@ const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const POLL_WAIT_S = 15, REQUEST_TIMEOUT_MS = (POLL_WAIT_S + 5) * 1000, STALE_MS = 20000, STATUS_TICK_MS = 500;
 let seq = -1, blobUrl = null, ended = false, m = null;
+const viewerKey = 'blinkshare-vid:' + sid;
+let viewerId = '';
+try { viewerId = sessionStorage.getItem(viewerKey) || ''; } catch {}
+if (!viewerId) {
+  viewerId = (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
+  try { sessionStorage.setItem(viewerKey, viewerId); } catch {}
+}
 
 async function loop() {
   if (!key) return $('state').textContent = 'This link is incomplete. Ask the sharer to copy the full link.';
   while (!ended) {
     try {
-      const r = await fetch('/api/s/' + sid + '/frame?after=' + seq + '&wait=' + POLL_WAIT_S, { headers: { Authorization: 'Bearer ' + key }, cache: 'no-store', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+      const r = await fetch('/api/s/' + sid + '/frame?after=' + seq + '&wait=' + POLL_WAIT_S, { headers: { Authorization: 'Bearer ' + key, 'X-Viewer-Id': viewerId }, cache: 'no-store', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
       if ([401, 404, 410].includes(r.status)) {
         ended = true; m = null;
         $('info').textContent = ''; $('f').hidden = true;
         return $('state').textContent = r.status === 401 ? 'The key in this link is wrong.' : 'This session has ended or does not exist.';
+      }
+      if (r.status === 403) {
+        let reason = '';
+        try { reason = (await r.json()).error || ''; } catch {}
+        m = null; $('info').textContent = ''; $('f').hidden = true;
+        if (reason === 'denied') {
+          ended = true;
+          return $('state').textContent = 'The sharer denied access to this link.';
+        }
+        $('state').textContent = 'Waiting for the sharer to allow this connection...';
+        await sleep(1000);
+        continue;
       }
       if (![200, 204, 304].includes(r.status)) {
         m = null; console.warn('viewer request returned unexpected status:', r.status);
