@@ -151,7 +151,7 @@ export default async (req, context) => {
     const mm = p.match(/^\/api\/s\/([\w-]+)(?:\/(frame|ping|meta))?$/);
     if (!mm) return json(404, { error: 'not found' });
     const sid = mm[1], what = mm[2] || '';
-    const m = await loadSession(sid, now);
+    let m = await loadSession(sid, now);
     if (!m) return json(404, { error: 'not found' });
     const key = (req.headers.get('authorization') || '').replace(/^Bearer /i, '');
 
