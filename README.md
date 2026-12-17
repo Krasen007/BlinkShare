@@ -2,11 +2,13 @@
 
 View-only screen sharing for AI agents. The sharer's browser captures the screen as periodic still images and sends them to a small relay; a viewer link lets an agent or browser fetch the latest frame. Frames live in memory only, and only the newest one is kept.
 
-Three files, no dependencies:
+Files:
 
-- `server.js` — Node 18+ relay and page server
-- `index.html` — sharer page (`getDisplayMedia`)
-- `viewer.html` — viewer page at `/v/<sid>`
+- `server.js` — local Node 18+ relay and page server (`npm start`)
+- `netlify/functions/api.mjs` — serverless relay for Netlify (Netlify Blobs storage)
+- `public/index.html` — sharer page (`getDisplayMedia`)
+- `public/viewer.html` — viewer page at `/v/<sid>`
+- `netlify.toml` — Netlify build, headers, and `/v/*` rewrite
 
 ## Quick start
 
@@ -26,7 +28,7 @@ The viewer shows `Live`, `Paused`, or `No signal from the sharer` if the feed st
 
 - Node.js 18+.
 - Sharing browser on `http://localhost` or HTTPS (browsers block screen capture on plain HTTP elsewhere).
-- HTTPS with a TLS reverse proxy/tunnel for remote use. Sessions live in process memory, so a stateless host won't work.
+- To host remotely without your own server, deploy to Netlify: `netlify.toml` publishes `public/` and routes `/api/*` to the function, which stores sessions and frames in Netlify Blobs. Long-poll waits are capped at 4 seconds there (Netlify's function timeout) and clients simply reconnect. With `server.js`, sessions live in process memory; use HTTPS behind a reverse proxy/tunnel.
 
 ## Agent API
 
@@ -70,7 +72,9 @@ Anyone with the viewer link can see the screen. Treat the link and tokens as bea
 
 ## Files
 
-- `server.js` — relay, API, page serving
-- `index.html` — sharer page
-- `viewer.html` — viewer page
+- `server.js` — local relay, API, page serving
+- `netlify/functions/api.mjs` — Netlify Function relay (API)
+- `public/index.html` — sharer page
+- `public/viewer.html` — viewer page
+- `netlify.toml` — Netlify config
 - `package.json` — `npm start` runs `node server.js` (Node 18+)

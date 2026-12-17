@@ -13,8 +13,8 @@ const MIN_PUSH_GAP_MS = 150;
 
 const sessions = new Map();
 const pages = {
-  sharer: fs.readFileSync(path.join(__dirname, 'index.html')),
-  viewer: fs.readFileSync(path.join(__dirname, 'viewer.html')),
+  sharer: fs.readFileSync(path.join(__dirname, 'public', 'index.html')),
+  viewer: fs.readFileSync(path.join(__dirname, 'public', 'viewer.html')),
 };
 const BASE = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' };
 const PAGE = {
