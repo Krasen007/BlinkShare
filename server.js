@@ -1,4 +1,4 @@
-// BlinkShare relay. Zero dependencies, Node 18+. Frames live in memory only; nothing is logged.
+// BlinkShare relay. Node 22.12+. Frames live in memory only; nothing is logged.
 // Run: node server.js   (put it behind HTTPS, e.g. Cloudflare Tunnel; localhost also works for testing)
 const http = require('http');
 const fs = require('fs');
@@ -8,11 +8,16 @@ const crypto = require('crypto');
 const positiveInt = (name, fallback) => {
   const value = process.env[name];
   if (value === undefined || value === '') return fallback;
-  if (!/^\d+$/.test(value) || +value <= 0) {
+  if (!/^\d+$/.test(value)) {
     console.error(`Invalid ${name}: expected a positive integer`);
     process.exit(1);
   }
-  return +value;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    console.error(`Invalid ${name}: expected a positive safe integer`);
+    process.exit(1);
+  }
+  return parsed;
 };
 
 const PORT = positiveInt('PORT', 8787);

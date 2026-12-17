@@ -5,7 +5,7 @@ On Netlify, session metadata and the newest frame are stored in Netlify Blobs; r
 
 Files:
 
-- `server.js` — local Node 18+ relay and page server (`npm start`)
+- `server.js` — local Node 22.12+ relay and page server (`npm start`)
 - `netlify/functions/api.mjs` — serverless relay for Netlify (Netlify Blobs storage)
 - `public/index.html` — sharer page (`getDisplayMedia`)
 - `public/viewer.html` — viewer page at `/v/<sid>`
@@ -27,7 +27,7 @@ The viewer shows `Live`, `Paused`, or `No signal from the sharer` if the feed st
 
 ## Requirements
 
-- Node.js 18+.
+- Node.js 22.12+ (required by `@netlify/blobs`).
 - Sharing browser on `http://localhost` or HTTPS (browsers block screen capture on plain HTTP elsewhere).
 - To host remotely without your own server, deploy to Netlify: `netlify.toml` publishes `public/` and routes `/api/*` to the function, which stores sessions and frames in Netlify Blobs. Long-poll waits are capped at 4 seconds there (Netlify's function timeout) and clients simply reconnect. With `server.js`, sessions live in process memory; use HTTPS behind a reverse proxy/tunnel.
 
@@ -86,4 +86,4 @@ Anyone with the viewer link can see the screen. Treat viewer links and push/view
 - `public/index.html` — sharer page
 - `public/viewer.html` — viewer page
 - `netlify.toml` — Netlify config
-- `package.json` — `npm start` runs `node server.js` (Node 18+)
+- `package.json` — `npm start` runs `node server.js` (Node 22.12+)

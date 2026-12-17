@@ -13,7 +13,7 @@ const MIN_PUSH_GAP_MS = 150;
 const MAX_WAIT_S = 4; // keep function runtime well under Netlify's 10s limit
 const POLL_MS = 250;
 
-const store = getStore('blinkshare');
+const store = getStore({ name: 'blinkshare', consistency: 'strong' });
 const BASE = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const token = (n = 16) => randomBytes(n).toString('base64url');
@@ -23,6 +23,8 @@ const json = (code, o) => send(code, JSON.stringify(o), { 'Content-Type': 'appli
 
 const sKey = sid => 's/' + sid;
 const fKey = sid => 'f/' + sid;
+const frameKey = (sid, seq) => 'f/' + sid + '/' + seq;
+const activityKey = sid => 'v/' + sid;
 
 const frameHeaders = m => {
   const now = Date.now();
@@ -33,14 +35,17 @@ const frameHeaders = m => {
     'X-Alive-Age-Ms': String(now - m.aliveAt), 'X-Paused': m.paused ? '1' : '0',
   };
 };
-const statusOf = (m, now) => ({
+const statusOf = (m, now, lastViewAt = 0) => ({
   seq: m.seq,
-  viewerSeenAgoMs: m.lastViewAt ? now - m.lastViewAt : null,
+  viewerSeenAgoMs: lastViewAt ? now - lastViewAt : null,
   expiresInMs: Math.min(m.created + MAX_MS, m.lastActive + IDLE_MS) - now,
 });
 
 async function endSession(sid) {
-  await Promise.all([store.delete(sKey(sid)), store.delete(fKey(sid))]);
+  await store.delete(fKey(sid));
+  const { blobs } = await store.list({ prefix: 'f/' + sid + '/' });
+  for (const blob of blobs) await store.delete(blob.key);
+  await store.delete(sKey(sid));
 }
 
 async function loadSession(sid, now) {
@@ -61,6 +66,19 @@ async function allowCreate(ip, now) {
   return true;
 }
 
+async function acquireLock(key, now = Date.now()) {
+  for (let i = 0; i < 40; i++) {
+    const result = await store.setJSON(key, { at: now }, { onlyIfNew: true });
+    if (result.modified) return true;
+    const existing = await store.get(key, { type: 'json' }).catch(() => null);
+    if (existing && now - (existing.at || 0) > 30e3) await store.delete(key);
+    await sleep(25);
+  }
+  return false;
+}
+
+const activityFor = async sid => await store.get(activityKey(sid), { type: 'json' }).catch(() => null);
+
 function sniff(b) { // accept only real JPEG/WebP so the relay can't be used as a generic file host
   if (b.length > 3 && b[0] === 0xFF && b[1] === 0xD8 && b[2] === 0xFF) return 'image/jpeg';
   if (b.length > 12) {
@@ -71,16 +89,30 @@ function sniff(b) { // accept only real JPEG/WebP so the relay can't be used as 
 
 async function createSession(req, context, now) {
   const ip = (context && context.ip) || (req.headers.get('x-nf-client-connection-ip') || req.headers.get('x-forwarded-for') || '').split(',')[0].trim() || 'unknown';
-  if (!(await allowCreate(ip, now))) return json(429, { error: 'busy' });
-  const { blobs } = await store.list({ prefix: 's/' });
-  if (blobs.length >= MAX_SESSIONS) return json(429, { error: 'busy' });
-  const m = {
-    id: token(9), pushToken: token(), viewToken: token(), created: now, lastActive: now, aliveAt: now,
-    lastPushAt: 0, lastViewAt: 0, type: '', seq: 0, w: 0, h: 0, capturedAt: 0, receivedAt: 0,
-    paused: false, hasFrame: false,
-  };
-  await store.setJSON(sKey(m.id), m);
-  return json(200, { sid: m.id, pushToken: m.pushToken, viewToken: m.viewToken });
+  const lock = 'locks/admission';
+  if (!(await acquireLock(lock, now))) return json(503, { error: 'busy' });
+  try {
+    if (!(await allowCreate(ip, now))) return json(429, { error: 'busy' });
+    const { blobs } = await store.list({ prefix: 's/' });
+    let live = 0;
+    for (const blob of blobs) {
+      const sid = blob.key.slice(2);
+      const session = await store.get(sKey(sid), { type: 'json' }).catch(() => null);
+      if (!session || now - session.lastActive > IDLE_MS || now - session.created > MAX_MS) {
+        if (session) await endSession(sid);
+      } else live++;
+    }
+    if (live >= MAX_SESSIONS) return json(429, { error: 'busy' });
+    const m = {
+      id: token(9), pushToken: token(), viewToken: token(), created: now, lastActive: now, aliveAt: now,
+      lastPushAt: 0, type: '', seq: 0, w: 0, h: 0, capturedAt: 0, receivedAt: 0,
+      paused: false, hasFrame: false, frameKey: null,
+    };
+    await store.setJSON(sKey(m.id), m);
+    return json(200, { sid: m.id, pushToken: m.pushToken, viewToken: m.viewToken });
+  } finally {
+    await store.delete(lock);
+  }
 }
 
 async function serveFrame(req, url, sid, m) {
@@ -100,7 +132,7 @@ async function serveFrame(req, url, sid, m) {
       m = await store.get(sKey(sid), { type: 'json' });
       continue;
     }
-    const frame = await store.get(fKey(sid), { type: 'arrayBuffer' });
+    const frame = await store.get(m.frameKey || fKey(sid), { type: 'arrayBuffer' });
     if (!frame) { m.hasFrame = false; return send(204, null, frameHeaders(m)); }
     return send(200, frame, { ...h, 'Content-Type': m.type, 'Content-Length': String(frame.byteLength) });
   }
@@ -125,8 +157,7 @@ export default async (req, context) => {
 
     if (req.method === 'GET' && (what === 'frame' || what === 'meta')) { // viewer key
       if (!same(key, m.viewToken)) return json(401, { error: 'bad key' });
-      m.lastViewAt = now;
-      await store.setJSON(sKey(sid), m);
+      await store.setJSON(activityKey(sid), { lastViewAt: now });
       if (what === 'frame') return serveFrame(req, url, sid, m);
       const fh = frameHeaders(m);
       return json(200, {
@@ -137,34 +168,53 @@ export default async (req, context) => {
 
     if (!same(key, m.pushToken)) return json(401, { error: 'bad key' }); // sharer key
 
-    if (req.method === 'DELETE' && !what) {
-      await endSession(sid);
-      return json(200, { ok: true });
-    }
+    const mutationLock = 'locks/session/' + sid;
+    if (!(await acquireLock(mutationLock, now))) return json(503, { error: 'busy' });
+    try {
+      m = await loadSession(sid, now);
+      if (!m) return json(404, { error: 'not found' });
+      if (!same(key, m.pushToken)) return json(401, { error: 'bad key' });
 
-    if (req.method === 'POST' && what === 'ping') { // heartbeat; X-Paused:1 also drops the stored frame
-      const paused = req.headers.get('x-paused') === '1';
-      m.aliveAt = m.lastActive = now; m.paused = paused;
-      if (paused) { m.hasFrame = false; await store.delete(fKey(sid)); }
-      await store.setJSON(sKey(sid), m);
-      return json(200, statusOf(m, now));
-    }
+      if (req.method === 'DELETE' && !what) {
+        await endSession(sid);
+        return json(200, { ok: true });
+      }
 
-    if (req.method === 'POST' && what === 'frame') {
-      if (now - m.lastPushAt < MIN_PUSH_GAP_MS) return json(429, { error: 'too fast' });
-      if (+req.headers.get('content-length') > MAX_FRAME) return json(413, { error: 'large' });
-      const body = await req.arrayBuffer();
-      if (body.byteLength > MAX_FRAME) return json(413, { error: 'large' });
-      const type = sniff(new Uint8Array(body));
-      if (!type) return json(415, { error: 'jpeg or webp only' });
-      await store.set(fKey(sid), body);
-      Object.assign(m, {
-        type, seq: m.seq + 1, w: +(req.headers.get('x-width') || 0), h: +(req.headers.get('x-height') || 0),
-        capturedAt: +(req.headers.get('x-captured-at') || 0) || now, receivedAt: now, aliveAt: now, lastActive: now,
-        lastPushAt: now, paused: false, hasFrame: true,
-      });
-      await store.setJSON(sKey(sid), m);
-      return json(200, statusOf(m, now));
+      if (req.method === 'POST' && what === 'ping') { // heartbeat; X-Paused:1 also drops the stored frame
+        const paused = req.headers.get('x-paused') === '1';
+        m.aliveAt = m.lastActive = now; m.paused = paused;
+        if (paused) {
+          m.hasFrame = false;
+          if (m.frameKey) await store.delete(m.frameKey);
+          await store.delete(fKey(sid));
+          m.frameKey = null;
+        }
+        await store.setJSON(sKey(sid), m);
+        const activity = await activityFor(sid);
+        return json(200, statusOf(m, now, activity?.lastViewAt || 0));
+      }
+
+      if (req.method === 'POST' && what === 'frame') {
+        if (now - m.lastPushAt < MIN_PUSH_GAP_MS) return json(429, { error: 'too fast' });
+        if (+req.headers.get('content-length') > MAX_FRAME) return json(413, { error: 'large' });
+        const body = await req.arrayBuffer();
+        if (body.byteLength > MAX_FRAME) return json(413, { error: 'large' });
+        const type = sniff(new Uint8Array(body));
+        if (!type) return json(415, { error: 'jpeg or webp only' });
+        const seq = m.seq + 1;
+        const publishedFrameKey = frameKey(sid, seq);
+        await store.set(publishedFrameKey, body);
+        Object.assign(m, {
+          type, seq, w: +(req.headers.get('x-width') || 0), h: +(req.headers.get('x-height') || 0),
+          capturedAt: +(req.headers.get('x-captured-at') || 0) || now, receivedAt: now, aliveAt: now, lastActive: now,
+          lastPushAt: now, paused: false, hasFrame: true, frameKey: publishedFrameKey,
+        });
+        await store.setJSON(sKey(sid), m);
+        const activity = await activityFor(sid);
+        return json(200, statusOf(m, now, activity?.lastViewAt || 0));
+      }
+    } finally {
+      await store.delete(mutationLock);
     }
     return json(405, { error: 'method not allowed' });
   } catch (e) {

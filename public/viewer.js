@@ -16,6 +16,12 @@ async function loop() {
         $('info').textContent = ''; $('f').hidden = true;
         return $('state').textContent = r.status === 401 ? 'The key in this link is wrong.' : 'This session has ended or does not exist.';
       }
+      if (![200, 204, 304].includes(r.status)) {
+        m = null; console.warn('viewer request returned unexpected status:', r.status);
+        $('state').textContent = 'Connection lost, retrying...';
+        await sleep(2000);
+        continue;
+      }
       const h = n => +r.headers.get(n);
       seq = h('X-Frame-Seq');
       m = { at: Date.now(), age: h('X-Frame-Age-Ms'), alive: h('X-Alive-Age-Ms'), paused: h('X-Paused') === 1, w: h('X-Frame-Width'), h: h('X-Frame-Height'), seq };

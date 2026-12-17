@@ -15,11 +15,11 @@ async function freePort() {
   return port;
 }
 
-async function startServer() {
+async function startServer(overrides = {}) {
   const port = await freePort();
   const child = spawn(process.execPath, ['server.js'], {
     cwd: root,
-    env: { ...process.env, PORT: String(port), IDLE_MS: '200', MAX_MS: '1000', MAX_FRAME: '100' },
+    env: { ...process.env, PORT: String(port), IDLE_MS: '2000', MAX_MS: '5000', MAX_FRAME: '100', ...overrides },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   for (let i = 0; i < 40; i++) {
@@ -73,6 +73,14 @@ test('local relay auth, frames, polling, pause, expiry, and health', async t => 
   assert.equal(paused.status, 200);
   assert.equal((await fetch(frameUrl, { headers: { Authorization: 'Bearer ' + session.viewToken } })).status, 204);
 
+});
+
+test('local relay expires idle sessions', async t => {
+  const { port, child } = await startServer({ IDLE_MS: '100', MAX_MS: '1000' });
+  t.after(() => child.kill());
+  const base = `http://127.0.0.1:${port}`;
+  const created = await fetch(base + '/api/session', { method: 'POST' });
+  const session = await created.json();
   await sleep(250);
   assert.equal((await fetch(`${base}/api/s/${session.sid}/meta`, {
     headers: { Authorization: 'Bearer ' + session.viewToken },
