@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BlinkShare viewer</title>
+<style>
+:root{color-scheme:light dark}
+body{margin:0;font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;background:Canvas;color:CanvasText}
+#bar{display:flex;gap:1.25rem;flex-wrap:wrap;padding:.5rem .75rem;border-bottom:1px solid #8885}
+#state{font-weight:600}
+img{display:block;max-width:100%;height:auto;margin:0 auto}
+</style>
+<div id="bar"><span id="state">Connecting...</span><span id="info"></span></div>
+<img id="f" alt="Shared screen" hidden>
+<script>
+// The key lives in the URL fragment, so it is never sent to the server or written to access logs.
+const sid = location.pathname.split('/').pop();
+const key = new URLSearchParams(location.hash.slice(1)).get('t');
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let seq = -1, blobUrl = null, ended = false, m = null;
+
+async function loop() {
+  if (!key) return $('state').textContent = 'This link is missing its key (the part after #).';
+  while (!ended) {
+    try {
+      const r = await fetch('/api/s/' + sid + '/frame?after=' + seq + '&wait=15', { headers: { Authorization: 'Bearer ' + key }, cache: 'no-store' });
+      if ([401, 404, 410].includes(r.status)) {
+        ended = true;
+        return $('state').textContent = r.status === 401 ? 'The key in this link is wrong.' : 'This session has ended or does not exist.';
+      }
+      const h = n => +r.headers.get(n);
+      seq = h('X-Frame-Seq');
+      m = { at: Date.now(), age: h('X-Frame-Age-Ms'), alive: h('X-Alive-Age-Ms'), paused: h('X-Paused') === 1, w: h('X-Frame-Width'), h: h('X-Frame-Height'), seq };
+      if (r.status === 200) {
+        const u = URL.createObjectURL(await r.blob());
+        $('f').src = u; $('f').hidden = false;
+        if (blobUrl) URL.revokeObjectURL(blobUrl);
+        blobUrl = u;
+      }
+      if (m.paused) $('f').hidden = true;
+    } catch (e) { m = null; $('state').textContent = 'Connection lost, retrying...'; await sleep(2000); }
+  }
+}
+
+setInterval(() => {
+  if (!m) return;
+  const waiting = m.age < 0;
+  $('state').textContent = m.paused ? 'The sharer paused the share'
+    : m.alive > 20000 ? 'No signal from the sharer for ' + Math.round(m.alive / 1000) + ' s. The share may have stopped.'
+    : waiting ? 'Waiting for the first frame...' : 'Live';
+  $('info').textContent = waiting || m.paused ? '' : 'Frame is ' + ((m.age + Date.now() - m.at) / 1000).toFixed(1) + ' s old, ' + m.w + 'x' + m.h + ', number ' + m.seq;
+}, 500);
+loop();
+</script>
