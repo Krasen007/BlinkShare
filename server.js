@@ -5,10 +5,21 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const PORT = +process.env.PORT || 8787;
-const IDLE_MS = 30 * 60e3, MAX_MS = 2 * 3600e3;
-const MAX_SESSIONS = +process.env.MAX_SESSIONS || 100;
-const MAX_FRAME = 1.5 * 1024 * 1024;
+const positiveInt = (name, fallback) => {
+  const value = process.env[name];
+  if (value === undefined || value === '') return fallback;
+  if (!/^\d+$/.test(value) || +value <= 0) {
+    console.error(`Invalid ${name}: expected a positive integer`);
+    process.exit(1);
+  }
+  return +value;
+};
+
+const PORT = positiveInt('PORT', 8787);
+const IDLE_MS = positiveInt('IDLE_MS', 30 * 60e3);
+const MAX_MS = positiveInt('MAX_MS', 2 * 3600e3);
+const MAX_SESSIONS = positiveInt('MAX_SESSIONS', 100);
+const MAX_FRAME = positiveInt('MAX_FRAME', 1.5 * 1024 * 1024);
 const MIN_PUSH_GAP_MS = 150;
 
 const sessions = new Map();
@@ -16,10 +27,16 @@ const pages = {
   sharer: fs.readFileSync(path.join(__dirname, 'public', 'index.html')),
   viewer: fs.readFileSync(path.join(__dirname, 'public', 'viewer.html')),
 };
+const assets = {
+  '/styles.css': ['text/css; charset=utf-8', 'public/styles.css'],
+  '/index.js': ['application/javascript; charset=utf-8', 'public/index.js'],
+  '/viewer.css': ['text/css; charset=utf-8', 'public/viewer.css'],
+  '/viewer.js': ['application/javascript; charset=utf-8', 'public/viewer.js'],
+};
 const BASE = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' };
 const PAGE = {
   'Content-Type': 'text/html; charset=utf-8',
-  'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob:; connect-src 'self'; worker-src blob:; frame-ancestors 'none'; base-uri 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src blob:; connect-src 'self'; worker-src blob:; frame-ancestors 'none'; base-uri 'none'",
 };
 
 const token = (n = 16) => crypto.randomBytes(n).toString('base64url'); // 16 bytes = 128 bits
@@ -108,6 +125,13 @@ function createSession(req, res) {
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost'), p = url.pathname;
+    if (req.method === 'GET' && p === '/health') return json(res, 200, { status: 'ok', sessions: sessions.size });
+    if (req.method === 'GET' && p === '/ready') return json(res, 200, { status: 'ready' });
+    const asset = assets[p];
+    if (req.method === 'GET' && asset) {
+      const [contentType, file] = asset;
+      return send(res, 200, fs.readFileSync(path.join(__dirname, file)), { ...PAGE, 'Content-Type': contentType });
+    }
     if (req.method === 'GET' && p === '/') return send(res, 200, pages.sharer, PAGE);
     if (req.method === 'GET' && /^\/v\/[\w-]+$/.test(p)) return send(res, 200, pages.viewer, PAGE);
     if (req.method === 'POST' && p === '/api/session') return createSession(req, res);
@@ -116,6 +140,10 @@ const server = http.createServer(async (req, res) => {
     const s = m && sessions.get(m[1]);
     if (!s) return json(res, 404, { error: 'not found' });
     const what = m[2] || '', key = bearer(req), now = Date.now();
+    if (now - s.lastActive > IDLE_MS || now - s.created > MAX_MS) {
+      end(s);
+      return json(res, 404, { error: 'not found' });
+    }
 
     if (req.method === 'GET' && (what === 'frame' || what === 'meta')) { // viewer key
       if (!same(key, s.viewToken)) return json(res, 401, { error: 'bad key' });

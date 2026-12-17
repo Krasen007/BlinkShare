@@ -112,6 +112,8 @@ export default async (req, context) => {
     const p = url.pathname.replace(/^\/\.netlify\/functions\/api/, '/api');
     const now = Date.now();
 
+    if (req.method === 'GET' && p === '/api/health') return json(200, { status: 'ok' });
+    if (req.method === 'GET' && p === '/api/ready') return json(200, { status: 'ready' });
     if (req.method === 'POST' && p === '/api/session') return createSession(req, context, now);
 
     const mm = p.match(/^\/api\/s\/([\w-]+)(?:\/(frame|ping|meta))?$/);

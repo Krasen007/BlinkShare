@@ -1,6 +1,7 @@
 # BlinkShare
 
-View-only screen sharing for AI agents. The sharer's browser captures the screen as periodic still images and sends them to a small relay; a viewer link lets an agent or browser fetch the latest frame. Frames live in memory only, and only the newest one is kept.
+View-only screen sharing for AI agents. The sharer's browser captures the screen as periodic still images and sends them to a small relay; a viewer link lets an agent or browser fetch the latest frame. With `server.js`, sessions and frames live in process memory and only the newest frame is kept.
+On Netlify, session metadata and the newest frame are stored in Netlify Blobs; restarting the function does not remove that data, but session expiry and deletion rules still apply.
 
 Files:
 
@@ -30,9 +31,17 @@ The viewer shows `Live`, `Paused`, or `No signal from the sharer` if the feed st
 - Sharing browser on `http://localhost` or HTTPS (browsers block screen capture on plain HTTP elsewhere).
 - To host remotely without your own server, deploy to Netlify: `netlify.toml` publishes `public/` and routes `/api/*` to the function, which stores sessions and frames in Netlify Blobs. Long-poll waits are capped at 4 seconds there (Netlify's function timeout) and clients simply reconnect. With `server.js`, sessions live in process memory; use HTTPS behind a reverse proxy/tunnel.
 
+## Operations
+
+- `GET /health` reports process/API health.
+- `GET /ready` reports readiness.
+- Local numeric settings can be overridden with `PORT`, `IDLE_MS`, `MAX_MS`, `MAX_FRAME`, and `MAX_SESSIONS`. Invalid values prevent startup.
+
+Run the test suite with `npm test`.
+
 ## Agent API
 
-Send the viewer token (`#t=<viewToken>` from the link) as a bearer header:
+The share link contains the viewer token in its URL fragment (`#t=<viewToken>`). Send that viewer token as a bearer header when calling the API:
 
 ```sh
 curl -H "Authorization: Bearer <viewToken>" \
@@ -68,7 +77,7 @@ curl -X POST https://<host>/api/session
 
 ## Security
 
-Anyone with the viewer link can see the screen. Treat the link and tokens as bearer secrets — don't log them. Use HTTPS off localhost. This is view-only: no input injection or remote control. Frames are not archived; restarting the relay invalidates all sessions.
+Anyone with the viewer link can see the screen. Treat viewer links and push/viewer tokens as bearer secrets—do not log or paste them. The viewer token in the URL fragment is not sent in the HTTP request line, but it is still visible to anyone who obtains or shares the link. Use HTTPS off localhost. This is view-only: no input injection or remote control. Local frames are not archived; restarting the local relay invalidates all sessions.
 
 ## Files
 

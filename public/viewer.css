@@ -1,0 +1,5 @@
+:root{color-scheme:light dark}
+body{margin:0;font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;background:Canvas;color:CanvasText}
+#bar{display:flex;gap:1.25rem;flex-wrap:wrap;padding:.5rem .75rem;border-bottom:1px solid #8885}
+#state{font-weight:600}
+img{display:block;max-width:100%;height:auto;margin:0 auto}
