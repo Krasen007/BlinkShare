@@ -1,5 +1,5 @@
 const $ = id => document.getElementById(id);
-const FORCE_MS = 10000, CHANGE_THRESHOLD = 0.1, CLIPBOARD_TOAST_MS = 1500, REQUEST_TIMEOUT_MS = 10000, TW = 96, TH = 54;
+const FORCE_MS = 5000, CHANGE_THRESHOLD = 0.01, CLIPBOARD_TOAST_MS = 1500, REQUEST_TIMEOUT_MS = 10000, TW = 96, TH = 54;
 const RETRY_STATUS = 'Connection issue. Retrying...';
 const fetchWithTimeout = (url, opt = {}, ms = REQUEST_TIMEOUT_MS) => fetch(url, { ...opt, signal: AbortSignal.timeout(ms) });
 let st = null;
